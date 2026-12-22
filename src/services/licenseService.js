@@ -122,6 +122,22 @@ function serializeLicense(payload, state, now) {
 }
 
 function validateLicense({ updateLastSeen = true } = {}) {
+  if (process.env.NODE_ENV === 'development') {
+    return {
+      allowed: true,
+      subscription: {
+        licenseId: 'development',
+        customer: 'Development environment',
+        issuedAt: null,
+        expiresAt: null,
+        lastSeenAt: null,
+        status: 'Development',
+        daysRemaining: null,
+        licensePath: getLicensePath(),
+      },
+    }
+  }
+
   let document
   try {
     document = readJson(getLicensePath())
