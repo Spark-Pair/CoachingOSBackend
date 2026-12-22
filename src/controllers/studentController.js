@@ -2,6 +2,7 @@ const mongoose = require('mongoose')
 const AttendanceDay = require('../models/AttendanceDay')
 const Class = require('../models/Class')
 const FeeRecord = require('../models/FeeRecord')
+const { getCurrentMonthlyFeeBalances } = require('../services/feeBalanceService')
 const Student = require('../models/Student')
 
 const STUDENT_PAGE_SIZE = 30
@@ -62,9 +63,14 @@ async function listStudents(req, res) {
     Student.countDocuments({ status: 'Active' }),
     Student.countDocuments({ status: 'Inactive' }),
   ])
+  const currentBalances = await getCurrentMonthlyFeeBalances(students)
 
   return res.json({
-    data: students.map((student) => ({ ...student, id: student._id })),
+    data: students.map((student) => ({
+      ...student,
+      id: student._id,
+      currentBalance: currentBalances.get(String(student._id)) || 0,
+    })),
     pagination: {
       page,
       pageSize: STUDENT_PAGE_SIZE,
