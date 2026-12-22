@@ -1,5 +1,7 @@
 const mongoose = require('mongoose')
 const FeeRecord = require('../models/FeeRecord')
+const FeeVoucher = require('../models/FeeVoucher')
+const FeeVoucherSequence = require('../models/FeeVoucherSequence')
 const Student = require('../models/Student')
 
 const FEE_PAGE_SIZE = 30
@@ -122,6 +124,144 @@ async function getStudentUnpaidMonths(req, res) {
   })
 }
 
+async function getFeeVoucherStudents(req, res) {
+  const month = String(req.query.month || '').trim()
+  if (!isValidMonth(month)) {
+    return res.status(400).json({ message: 'A valid voucher month is required.' })
+  }
+
+  const monthStart = new Date(`${month}-01T00:00:00.000Z`)
+  const nextMonthStart = new Date(monthStart)
+  nextMonthStart.setUTCMonth(nextMonthStart.getUTCMonth() + 1)
+
+  const students = await Student.find({
+    status: 'Active',
+    joiningDate: { $lt: nextMonthStart },
+  })
+    .sort({ className: 1, group: 1, rollNo: 1 })
+    .select('_id name parentName group rollNo classId className monthlyFee joiningDate status')
+    .lean()
+
+  if (!students.length) return res.json({ data: [] })
+
+  const studentIds = students.map((student) => student._id)
+  const records = await FeeRecord.find({
+    studentId: { $in: studentIds },
+    month: { $lte: month },
+  })
+    .select('studentId month amount')
+    .lean()
+
+  const paidMonthsByStudent = new Map()
+  for (const record of records) {
+    const studentId = String(record.studentId)
+    const paidMonths = paidMonthsByStudent.get(studentId) || new Map()
+    paidMonths.set(record.month, record)
+    paidMonthsByStudent.set(studentId, paidMonths)
+  }
+
+  const data = students.map((student) => {
+    const id = String(student._id)
+    const joiningMonth = toMonthValue(student.joiningDate)
+    const paidMonths = paidMonthsByStudent.get(id) || new Map()
+    let previousBalance = 0
+    let cursor = new Date(`${joiningMonth}-01T00:00:00.000Z`)
+
+    // Every month from joining through the month before this voucher is due.
+    while (cursor.toISOString().slice(0, 7) < month) {
+      const dueMonth = cursor.toISOString().slice(0, 7)
+      if (!paidMonths.has(dueMonth)) previousBalance += Number(student.monthlyFee || 0)
+      cursor.setUTCMonth(cursor.getUTCMonth() + 1)
+    }
+
+    const currentPayment = paidMonths.get(month)
+    const rollNo = String(student.rollNo || '').trim()
+    return {
+      id,
+      studentId: id,
+      name: student.name,
+      parentName: student.parentName,
+      group: student.group || '',
+      rollNo,
+      classId: String(student.classId || ''),
+      className: student.className,
+      monthlyFee: Number(student.monthlyFee || 0),
+      joiningDate: student.joiningDate,
+      previousBalance,
+      isCurrentMonthPaid: Boolean(currentPayment),
+      currentPaidAmount: Number(currentPayment?.amount || 0),
+    }
+  })
+
+  return res.json({ data })
+}
+
+async function nextFeeVoucherNumber(month) {
+  let sequence
+  try {
+    sequence = await FeeVoucherSequence.findByIdAndUpdate(
+      month,
+      { $inc: { nextNumber: 1 } },
+      { upsert: true, returnDocument: 'after', setDefaultsOnInsert: true },
+    )
+  } catch (error) {
+    // Concurrent first requests can race while inserting the monthly counter.
+    if (error.code !== 11000) throw error
+    sequence = await FeeVoucherSequence.findByIdAndUpdate(
+      month,
+      { $inc: { nextNumber: 1 } },
+      { returnDocument: 'after' },
+    )
+  }
+
+  const year = month.slice(2, 4)
+  const monthNumber = month.slice(5, 7)
+  return `${year}-${monthNumber}${String(sequence.nextNumber).padStart(3, '0')}`
+}
+
+async function assignFeeVoucherNumbers(req, res) {
+  const month = String(req.body.month || '').trim()
+  const requestedIds = Array.isArray(req.body.studentIds) ? req.body.studentIds.map((id) => String(id).trim()) : []
+  const studentIds = [...new Set(requestedIds)]
+
+  if (!isValidMonth(month) || !studentIds.length || studentIds.some((id) => !mongoose.isValidObjectId(id))) {
+    return res.status(400).json({ message: 'A valid month and at least one valid student are required.' })
+  }
+
+  const monthStart = new Date(`${month}-01T00:00:00.000Z`)
+  const nextMonthStart = new Date(monthStart)
+  nextMonthStart.setUTCMonth(nextMonthStart.getUTCMonth() + 1)
+  const eligibleStudents = await Student.find({
+    _id: { $in: studentIds },
+    status: 'Active',
+    joiningDate: { $lt: nextMonthStart },
+  }).select('_id').lean()
+  const eligibleIds = new Set(eligibleStudents.map((student) => String(student._id)))
+
+  if (studentIds.some((id) => !eligibleIds.has(id))) {
+    return res.status(400).json({ message: 'One or more selected students are no longer eligible for this voucher month.' })
+  }
+
+  const data = []
+  for (const studentId of studentIds) {
+    let voucher = await FeeVoucher.findOne({ month, studentId }).lean()
+    if (!voucher) {
+      const voucherNo = await nextFeeVoucherNumber(month)
+      try {
+        voucher = await FeeVoucher.create({ month, studentId, voucherNo })
+      } catch (error) {
+        // Reuse the original number when the same student/month is assigned concurrently.
+        if (error.code !== 11000) throw error
+        voucher = await FeeVoucher.findOne({ month, studentId }).lean()
+        if (!voucher) throw error
+      }
+    }
+    data.push({ studentId, voucherNo: voucher.voucherNo })
+  }
+
+  return res.json({ data })
+}
+
 async function createFeeRecord(req, res) {
   const studentId = String(req.body.studentId || '').trim()
   const month = String(req.body.month || '').trim()
@@ -177,7 +317,9 @@ async function deleteFeeRecord(req, res) {
 
 module.exports = {
   createFeeRecord,
+  assignFeeVoucherNumbers,
   deleteFeeRecord,
+  getFeeVoucherStudents,
   getStudentUnpaidMonths,
   listFees,
 }
